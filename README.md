@@ -31,6 +31,6 @@ Output is byte-identical either way; `core/test/run_tests.sh` checks 1 and 4 job
 ## Notes / limits
 * Keys: `prod.keys` needs `header_key`, and the master key generation the game uses (key-area/titlekek keys are derived if absent).
 * Tickets embedded in an NSP are used automatically (common titlekey type). Personalised tickets are not supported.
-* Not supported: NSZ/XCZ (compressed), NCA0, sparse/compressed NCAs.
+* Supported: NCAs whose RomFS has the compression layer (LZ4 blocks), and sparse base NCAs of update-split games (add the update NSP/XCI too). Not supported: NSZ/XCZ (compressed files), NCA0.
 * DLC: listed under the base game it belongs to; if several versions of the same DLC are present the newest is used. DLC files without the base game in your library are not shown.
 * Android 11+ won't let you pick the storage root or Download as the output folder – choose a subfolder.

@@ -38,6 +38,17 @@ public class RunTest {
         try (Container x = open(dir + "/game.xci")) {
             Dumper.dump(x, null, app, true, true, null, keys, sink(Paths.get(dir, "out_xci")), pr, jobs);
         }
+        try (Container b = open(dir + "/compressed.nsp")) {      // LZ4 / raw / zero blocks in the RomFS
+            Dumper.dump(b, null, 0x0100ABCD00022000L, true, true, null, keys, sink(Paths.get(dir, "out_comp")), pr, jobs);
+        }
+        try (Container b = open(dir + "/sparse.nsp"); Container u = open(dir + "/update.nsp")) {   // sparse base + update
+            Dumper.dump(b, u, app, true, true, null, keys, sink(Paths.get(dir, "out_sparse")), pr, jobs);
+        }
+        expectFail("sparse base without update", IOException.class, "sparse", () -> {
+            try (Container b = open(dir + "/sparse.nsp")) {
+                Dumper.dump(b, null, app, false, true, null, keys, sink(Paths.get(dir, "out_sparse_alone")), pr, jobs);
+            }
+        });
         long dlc1 = app + 0x1001, dlc2 = app + 0x1002;
         try (Container d = open(dir + "/dlc.nsp")) {   // DLC only, no base game needed
             Dumper.dump(null, null, app, false, false,

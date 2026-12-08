@@ -160,6 +160,89 @@ def sec_bktr(base_files, new_files):
         return out
     return (h, data, enc)
 
+
+# ---------------- NCA compression layer + sparse base (new-format games)
+def lz4_block(d):
+    n = len(d); out = bytearray(); i = 0; anchor = 0; tab = {}
+    while i + 12 <= n:
+        k = d[i:i + 4]; j = tab.get(k); tab[k] = i
+        if j is not None and i - j < 65536:
+            m = 4
+            while i + m < n - 5 and d[j + m] == d[i + m]: m += 1
+            lit = d[anchor:i]; ll = len(lit); start = len(out)
+            out.append(min(ll, 15) << 4 | min(m - 4, 15))
+            if ll >= 15:
+                r = ll - 15
+                while r >= 255: out.append(255); r -= 255
+                out.append(r)
+            out.extend(lit); out.extend(struct.pack("<H", i - j))
+            if m - 4 >= 15:
+                r = m - 4 - 15
+                while r >= 255: out.append(255); r -= 255
+                out.append(r)
+            i += m; anchor = i
+        else:
+            i += 1
+    lit = d[anchor:]; ll = len(lit)
+    out.append(min(ll, 15) << 4)
+    if ll >= 15:
+        r = ll - 15
+        while r >= 255: out.append(255); r -= 255
+        out.append(r)
+    out.extend(lit)
+    return bytes(out)
+
+def sec_romfs_compressed(files, block=0x10000):
+    img = romfs(files); blocks = b""; ents = []
+    for v in range(0, len(img), block):
+        chunk = img[v:v + block]
+        if not any(chunk): ents.append((v, len(blocks), 1, 0)); continue
+        c = lz4_block(chunk)
+        if len(c) < len(chunk): ents.append((v, len(blocks), 3, len(c))); blocks += c
+        else: ents.append((v, len(blocks), 0, 0)); blocks += chunk
+    tree = bktr_tree([struct.pack("<QQBxxxI", v, p, t, z) for v, p, t, z in ents], 0x18, len(img))
+    level = blocks + tree
+    def setup(h):
+        h[0x90:0x98] = u64(0x4000); h[0x98:0xA0] = u64(len(level))
+        h[0x178:0x180] = u64(len(blocks)); h[0x180:0x188] = u64(len(tree)); h[0x188:0x18C] = b"BKTR"
+        h[0x18C:0x190] = struct.pack("<I", 1); h[0x190:0x194] = struct.pack("<I", len(ents))
+    return sec_ctr(0, 3, b"\0" * 0x4000 + level, setup), ents
+
+def make_nca_sparse(ctype, tid, pages_gone, data, rights, content_key, gen_sp=5):
+    """Base NCA whose RomFS section is sparse: pages in pages_gone are storage 1 (zeros); the rest is stored compactly."""
+    data = pad(data, 0x200); V = len(data); PG = 0x1000
+    ents = []; phys_plain = b""; segs = []
+    for o in range(0, V, PG):
+        gone = o in pages_gone
+        if ents and ents[-1][2] == (1 if gone else 0): continue
+        ents.append((o, len(phys_plain), 1 if gone else 0))
+    # compact physical data
+    phys_plain = b""; ents2 = []
+    for k, (o, _, st) in enumerate(ents):
+        e = ents[k + 1][0] if k + 1 < len(ents) else V
+        ents2.append((o, len(phys_plain), st))
+        if st == 0: segs.append((o, len(phys_plain), e - o)); phys_plain += data[o:e]
+    tree = bktr_tree([struct.pack("<QQI", v, p, st) for v, p, st in ents2], 0x14, V)
+    phys = 0xC00; t_off = align(len(phys_plain), 0x10)
+    h = fs_hdr(0, 3, 3); h[0x90:0x98] = u64(0x4000); h[0x98:0xA0] = u64(V - 0x4000)
+    h[0x148:0x150] = u64(t_off); h[0x150:0x158] = u64(len(tree)); h[0x158:0x15C] = b"BKTR"
+    h[0x15C:0x160] = struct.pack("<I", 1); h[0x160:0x164] = struct.pack("<I", len(ents2))
+    h[0x168:0x170] = u64(phys); h[0x170:0x172] = struct.pack("<H", gen_sp)
+    ctr8 = bytes(h[0x140:0x148]); start = 0xC00
+    body = bytearray(t_off + len(tree))
+    for (o, po, ln) in segs:
+        body[po:po + ln] = ctr(content_key, ctr_iv(ctr8, start + o), data[o:o + ln])
+    body[t_off:] = ctr(content_key, ctr_iv(ctr8, phys + t_off, gen_override=gen_sp << 16), tree)
+    area = rb(16) + rb(16) + content_key + rb(16)
+    hd = bytearray(0xC00)
+    hd[0x200:0x204] = b"NCA3"; hd[0x205] = ctype; hd[0x206] = 3; hd[0x207] = 0
+    hd[0x208:0x210] = u64(phys + len(body)); hd[0x210:0x218] = u64(tid); hd[0x220] = 3
+    hd[0x230:0x240] = rights; hd[0x300:0x340] = ecb_enc(KAK, area)
+    hd[0x240:0x250] = struct.pack("<IIQ", start // 0x200, (start + V) // 0x200, 0)
+    hd[0x400:0x600] = bytes(h)
+    enc_hd = b"".join(xts_enc_sector(HEADER_KEY, s, bytes(hd[s * 0x200:(s + 1) * 0x200])) for s in range(6))
+    return enc_hd + bytes(body)
+
 def tik(rights, enc_titlekey):
     t = bytearray(0x2C0); t[0:4] = struct.pack("<I", 0x10004); body = 4 + 0x100 + 0x3C
     t[body + 0x40: body + 0x50] = enc_titlekey; t[body + 0x141] = 0; t[body + 0x160: body + 0x170] = rights
@@ -194,6 +277,22 @@ prog_u = nca_blob(0, UPD, [sec_pfs(upd_exefs), sec_bktr(base_rom, new_rom)], rig
 ctrl_u = nca_blob(2, UPD, [sec_romfs({"control.nacp": nacp("Test Game: Ünïcode", "1.1.0"), "icon_AmericanEnglish.dat": icon})], rights=rights_u, content_key=tk)
 meta_u = nca_blob(1, UPD, [sec_pfs({"Patch_%016x.cnmt" % UPD: cnmt(UPD, 65536, 0x81)})])
 
+
+# ---- new-format content: compressed RomFS (own title) and a sparse base that needs its update
+APP3 = 0x0100ABCD00022000
+comp_rom = {"txt/a.txt": b"hello compressed world, ok? " * 9000, "rand.bin": rb(100000), "zeros.bin": bytes(200000),
+            "mix.bin": rb(5000) + bytes(70000) + b"abc" * 30000, "small.txt": b"tiny"}
+(sec_c, comp_ents) = sec_romfs_compressed(comp_rom)
+assert {e[2] for e in comp_ents} == {0, 1, 3}, "test must cover raw, zero and LZ4 blocks"
+prog_c = nca_blob(0, APP3, [sec_pfs(base_exefs), sec_c], rights=rights, content_key=tk)
+meta_c = nca_blob(1, APP3, [sec_pfs({"Application_%016x.cnmt" % APP3: cnmt(APP3, 0, 0x80)})])
+# sparse base of APP: pages that the update replaces are not stored
+_B = b"\0" * 0x4000 + romfs(base_rom); _N = b"\0" * 0x4000 + romfs(new_rom)
+_L = align(max(len(_B), len(_N)), 0x1000); _B = pad(_B, 0x1000).ljust(_L, b"\0"); _N = pad(_N, 0x1000).ljust(_L, b"\0")
+gone = {o for o in range(0, _L, 0x1000) if _B[o:o + 0x1000] != _N[o:o + 0x1000]}
+assert gone, "test must replace some pages"
+prog_s = make_nca_sparse(0, APP, gone, b"\0" * 0x4000 + romfs(base_rom), rights, tk)
+
 # ---- DLC: DLC1 has a proper CNMT content list (+ hash-style NCA name); DLC2 has two data NCAs found by header only
 DLC1 = APP + 0x1001; DLC2 = APP + 0x1002
 rights_d1 = rb(15) + bytes([GEN]); rights_d2 = rb(15) + bytes([GEN])
@@ -222,6 +321,10 @@ open(out + "/base.nsp", "wb").write(pfs0({"p.nca": prog_b, "c.nca": ctrl_b, "m.c
 open(out + "/update.nsp", "wb").write(pfs0({"p.nca": prog_u, "c.nca": ctrl_u, "m.cnmt.nca": meta_u, "r.tik": tik(rights_u, enc_tk)}))
 open(out + "/dlc.nsp", "wb").write(pfs0({cid_d1.hex() + ".nca": data_d1, "d1.cnmt.nca": meta_d1, "d1.tik": tik(rights_d1, enc_tk),
                                          "d2a.nca": data_d2a, "d2b.nca": data_d2b, "d2.cnmt.nca": meta_d2, "d2.tik": tik(rights_d2, enc_tk)}))
+
+open(out + "/compressed.nsp", "wb").write(pfs0({"p.nca": prog_c, "m.cnmt.nca": meta_c, "r.tik": tik(rights, enc_tk)}))
+# sparse base: program NCA is a sparse base (its RomFS has holes)
+open(out + "/sparse.nsp", "wb").write(pfs0({"p.nca": prog_s, "c.nca": ctrl_b, "m.cnmt.nca": meta_b, "r.tik": tik(rights, enc_tk)}))
 # XCI: pad header, HFS0 root at 0xF000
 sec = hfs0({"p.nca": prog_b, "c.nca": ctrl_b, "m.cnmt.nca": meta_b, "r.tik": tik(rights, enc_tk)})
 root = hfs0({"update": hfs0({}), "secure": sec})
@@ -233,6 +336,7 @@ def dump_expected(d, files):
         fp = os.path.join(out, d, p); os.makedirs(os.path.dirname(fp), exist_ok=True); open(fp, "wb").write(b)
 dump_expected("exp_base/exefs", base_exefs); dump_expected("exp_base/romfs", base_rom)
 dump_expected("exp_merged/exefs", upd_exefs); dump_expected("exp_merged/romfs", new_rom)
+dump_expected("exp_comp/exefs", base_exefs); dump_expected("exp_comp/romfs", comp_rom)
 dump_expected("exp_dlc/dlc/%016X/romfs" % DLC1, dlc1_rom)
 dump_expected("exp_dlc/dlc/%016X/romfs" % DLC2, dlc2_rom_a); dump_expected("exp_dlc/dlc/%016X/romfs_2" % DLC2, dlc2_rom_b)
 print("generated", os.listdir(out))

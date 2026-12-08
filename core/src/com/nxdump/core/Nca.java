@@ -105,6 +105,7 @@ public final class Nca {
     /** Decrypted section contents (offset 0 = start of section). */
     public Source openSection(Section s) throws IOException {
         if (s == null || !s.exists()) throw new NxException(name + ": section missing");
+        if (isSparse(s)) return openSparse(s);
         Source raw = src.slice(s.start, s.size());
         switch (s.encType) {
             case ENC_NONE: return raw;
@@ -118,7 +119,51 @@ public final class Nca {
     /** The filesystem payload of a section: PFS0 image, or RomFS image inside the IVFC layout. */
     public Source openData(Section s) throws IOException { return fsData(s, openSection(s)); }
 
+    /** Base NCA of an update-split title: the section is a bucket tree over partial data (fs header 0x148). */
+    public static boolean isSparse(Section s) {
+        return Bin.magic(s.hdr, 0x158, "BKTR") && Bin.le32(s.hdr, 0x160) > 0;
+    }
+
+    /** RomFS data level holds LZ4 blocks plus a table (fs header 0x178 / 0x188). */
+    public static boolean isCompressed(Section s) {
+        return Bin.magic(s.hdr, 0x188, "BKTR") && Bin.le32(s.hdr, 0x190) > 0;
+    }
+
+    /**
+     * Sparse section: storage 0 = data at physicalOffset + p in the NCA, decrypted with the virtual counter;
+     * storage 1 = zeros (the update replaces it). The table is decrypted with the sparse generation (&lt;&lt; 16).
+     */
+    private Source openSparse(Section s) throws IOException {
+        byte[] h = s.hdr;
+        long tOff = Bin.le64(h, 0x148), tSize = Bin.le64(h, 0x150);
+        int count = Bin.le32(h, 0x160);
+        long phys = Bin.le64(h, 0x168);
+        int gen = Bin.le16(h, 0x170);
+        if (tSize <= 0 || tSize > (64 << 20) || phys < 0 || phys + tOff + tSize > src.size())
+            throw new NxException(name + ": sparse table lies outside the file");
+        byte[] key = contentKey();
+        byte[] up = upper16(s);
+        byte[] tup = up.clone();
+        Bin.putBe32(tup, 4, gen << 16);
+        byte[] table = new byte[(int) tSize];
+        Aes.ctrRead(src, key, tup, 0, phys + tOff, table, 0, table.length);
+        BucketTree t = BucketTree.parse(table, 0x14, count, name + ": sparse table");
+        if (t.end != s.size())
+            throw new NxException(name + ": sparse table covers " + t.end + " bytes, the section has " + s.size());
+        long[] v = new long[count], p = new long[count];
+        int[] st = new int[count];
+        for (int i = 0; i < count; i++) { v[i] = t.le64(i, 0); p[i] = t.le64(i, 8); st[i] = t.le32(i, 16); }
+        if (v[0] != 0) throw new NxException(name + ": sparse table does not start at 0");
+        return new Sparse(src, key, up, s.start, phys, v, p, st, t.end);
+    }
+
     Source fsData(Section s, Source decrypted) throws IOException {
+        Source lvl = fsLevel(s, decrypted);
+        if (s.fsType == FS_ROMFS && isCompressed(s)) return new Compressed(lvl, s.hdr, name);
+        return lvl;
+    }
+
+    private Source fsLevel(Section s, Source decrypted) throws IOException {
         long off, len;
         if (s.hashType == 2 || s.hashType == 5) { off = Bin.le64(s.hdr, 0x40); len = Bin.le64(s.hdr, 0x48); }
         else if (s.hashType == 3 || s.hashType == 6) { off = Bin.le64(s.hdr, 0x90); len = Bin.le64(s.hdr, 0x98); }
@@ -201,6 +246,107 @@ public final class Nca {
     }
 
     // ---- storages ---------------------------------------------------------------------------
+
+    /** Decoded view of a sparse section (see openSparse). */
+    private static final class Sparse implements Source {
+        private final Source nca; private final byte[] key, upper; private final long absStart, phys, size;
+        private final long[] v, p; private final int[] st;
+        Sparse(Source nca, byte[] key, byte[] upper, long absStart, long phys, long[] v, long[] p, int[] st, long size) {
+            this.nca = nca; this.key = key; this.upper = upper; this.absStart = absStart; this.phys = phys;
+            this.v = v; this.p = p; this.st = st; this.size = size;
+        }
+        @Override public long size() { return size; }
+        @Override public void read(long pos, byte[] b, int off, int len) throws IOException {
+            if (pos < 0 || len < 0 || pos + len > size) throw new java.io.EOFException("Read past end of sparse section");
+            while (len > 0) {
+                int i = BucketTree.floor(v, pos);
+                long segEnd = i + 1 < v.length ? v[i + 1] : size;
+                int n = (int) Math.min(len, segEnd - pos);
+                if (n <= 0) throw new NxException("Corrupt sparse table");
+                if (st[i] == 0) {
+                    long c = absStart + pos;                         // counter position (virtual)
+                    long r = phys + p[i] + (pos - v[i]);             // where the bytes sit in the NCA
+                    final long delta = r - c;
+                    Source shifted = new Source() {
+                        @Override public long size() { return Long.MAX_VALUE / 2; }
+                        @Override public void read(long q, byte[] bb, int o, int l) throws IOException { nca.read(q + delta, bb, o, l); }
+                    };
+                    Aes.ctrRead(shifted, key, upper, 0, c, b, off, n);
+                } else {
+                    java.util.Arrays.fill(b, off, off + n, (byte) 0);
+                }
+                pos += n; off += n; len -= n;
+            }
+        }
+    }
+
+    /** RomFS data level with the NCA compression layer undone: blocks {virtual, physical, type (0 raw, 1 zeros, 3 LZ4), size}. */
+    private static final class Compressed implements Source {
+        private final Source level; private final long size;
+        private final long[] v, p; private final int[] type; private final long[] psz;
+        private static final int CACHE = 8;
+        private final int[] cacheIdx = new int[CACHE];
+        private final byte[][] cacheData = new byte[CACHE][];
+        private int next;
+
+        Compressed(Source level, byte[] h, String name) throws IOException {
+            this.level = level;
+            long tOff = Bin.le64(h, 0x178), tSize = Bin.le64(h, 0x180);
+            int count = Bin.le32(h, 0x190);
+            if (tSize <= 0 || tSize > (256L << 20) || tOff < 0 || tOff + tSize > level.size())
+                throw new NxException(name + ": compression table lies outside the data");
+            byte[] table = level.read(tOff, (int) tSize);
+            BucketTree t = BucketTree.parse(table, 0x18, count, name + ": compression table");
+            v = new long[count]; p = new long[count]; type = new int[count]; psz = new long[count];
+            for (int i = 0; i < count; i++) {
+                v[i] = t.le64(i, 0); p[i] = t.le64(i, 8); type[i] = t.u8(i, 16); psz[i] = t.le32(i, 20) & 0xFFFFFFFFL;
+            }
+            size = t.end;
+            if (v[0] != 0) throw new NxException(name + ": compression table does not start at 0");
+            for (int i = 0; i < count; i++) {
+                long vlen = (i + 1 < count ? v[i + 1] : size) - v[i];
+                long ext = type[i] == 0 ? vlen : type[i] == 1 ? 0 : psz[i];
+                if (type[i] != 1 && p[i] + ext > tOff)
+                    throw new NxException(name + ": compressed block " + i + " lies outside the data");
+                if (vlen < 0 || vlen > (64 << 20)) throw new NxException(name + ": compressed block " + i + " has a bad size");
+            }
+            java.util.Arrays.fill(cacheIdx, -1);
+        }
+
+        @Override public long size() { return size; }
+
+        @Override public void read(long pos, byte[] b, int off, int len) throws IOException {
+            if (pos < 0 || len < 0 || pos + len > size) throw new java.io.EOFException("Read past end of decompressed RomFS");
+            while (len > 0) {
+                int i = BucketTree.floor(v, pos);
+                long vend = i + 1 < v.length ? v[i + 1] : size;
+                long into = pos - v[i];
+                int n = (int) Math.min(len, vend - pos);
+                if (n <= 0) throw new NxException("Corrupt compression table");
+                if (type[i] == 1) {
+                    java.util.Arrays.fill(b, off, off + n, (byte) 0);
+                } else if (type[i] == 0) {
+                    level.read(p[i] + into, b, off, n);
+                } else if (type[i] == 3) {
+                    byte[] d = block(i, (int) (vend - v[i]));
+                    System.arraycopy(d, (int) into, b, off, n);
+                } else {
+                    throw new NxException("Compressed RomFS: block type " + type[i] + " is not handled");
+                }
+                pos += n; off += n; len -= n;
+            }
+        }
+
+        private synchronized byte[] block(int i, int vlen) throws IOException {
+            for (int k = 0; k < CACHE; k++) if (cacheIdx[k] == i) return cacheData[k];
+            byte[] raw = level.read(p[i], (int) psz[i]);
+            byte[] d = new byte[vlen];
+            if (!Lz4.decompress(raw, raw.length, d)) throw new NxException("Compressed RomFS block " + i + " does not decompress");
+            int slot = next++ % CACHE;
+            cacheIdx[slot] = i; cacheData[slot] = d;
+            return d;
+        }
+    }
 
     private static final class Ctr implements Source {
         private final Source raw; private final byte[] key, upper; private final long absStart;

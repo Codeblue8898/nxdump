@@ -168,6 +168,8 @@ public final class Dumper {
             } else if (us != null) {
                 img = updProg.openData(us);
             } else if (bs != null) {
+                if (Nca.isSparse(bs))
+                    throw new NxException("This base game holds only part of the game (sparse); add its update NSP/XCI as well");
                 img = baseProg.openData(bs);
             } else {
                 throw new NxException("RomFS section not found");
