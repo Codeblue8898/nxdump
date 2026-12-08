@@ -162,7 +162,7 @@ public final class Dumper {
             Source img;
             Nca.Section bs = baseProg.section(Nca.FS_ROMFS);
             Nca.Section us = updProg != null ? updProg.section(Nca.FS_ROMFS) : null;
-            if (us != null && us.encType == Nca.ENC_CTR_EX) {
+            if (us != null && us.isCtrEx()) {
                 if (bs == null) throw new NxException("Base game has no RomFS to patch");
                 img = updProg.openPatchedRomFs(us, baseProg.openSection(bs));
             } else if (us != null) {

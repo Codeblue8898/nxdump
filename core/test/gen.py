@@ -208,6 +208,14 @@ def sec_romfs_compressed(files, block=0x10000):
         h[0x18C:0x190] = struct.pack("<I", 1); h[0x190:0x194] = struct.pack("<I", len(ents))
     return sec_ctr(0, 3, b"\0" * 0x4000 + level, setup), ents
 
+def sec_romfs_skip(files):
+    """encryption type 5: the hash layers in front of the data level are plain, the data level is AES-CTR."""
+    img = romfs(files)
+    def setup(h): h[0x90:0x98] = u64(0x4000); h[0x98:0xA0] = u64(len(img))
+    h = fs_hdr(0, 3, 5); setup(h); ctr8 = bytes(h[0x140:0x148])
+    def enc(pos, d, key): return d[:0x4000] + ctr(key, ctr_iv(ctr8, pos + 0x4000), d[0x4000:])
+    return (h, b"\x5a" * 0x4000 + img, enc)
+
 def make_nca_sparse(ctype, tid, pages_gone, data, rights, content_key, gen_sp=5):
     """Base NCA whose RomFS section is sparse: pages in pages_gone are storage 1 (zeros); the rest is stored compactly."""
     data = pad(data, 0x200); V = len(data); PG = 0x1000
@@ -286,6 +294,9 @@ comp_rom = {"txt/a.txt": b"hello compressed world, ok? " * 9000, "rand.bin": rb(
 assert {e[2] for e in comp_ents} == {0, 1, 3}, "test must cover raw, zero and LZ4 blocks"
 prog_c = nca_blob(0, APP3, [sec_pfs(base_exefs), sec_c], rights=rights, content_key=tk)
 meta_c = nca_blob(1, APP3, [sec_pfs({"Application_%016x.cnmt" % APP3: cnmt(APP3, 0, 0x80)})])
+APP4 = 0x0100ABCD00032000
+prog_k = nca_blob(0, APP4, [sec_pfs(base_exefs), sec_romfs_skip(comp_rom)], rights=rights, content_key=tk)
+meta_k = nca_blob(1, APP4, [sec_pfs({"Application_%016x.cnmt" % APP4: cnmt(APP4, 0, 0x80)})])
 # sparse base of APP: pages that the update replaces are not stored
 _B = b"\0" * 0x4000 + romfs(base_rom); _N = b"\0" * 0x4000 + romfs(new_rom)
 _L = align(max(len(_B), len(_N)), 0x1000); _B = pad(_B, 0x1000).ljust(_L, b"\0"); _N = pad(_N, 0x1000).ljust(_L, b"\0")
@@ -322,6 +333,7 @@ open(out + "/update.nsp", "wb").write(pfs0({"p.nca": prog_u, "c.nca": ctrl_u, "m
 open(out + "/dlc.nsp", "wb").write(pfs0({cid_d1.hex() + ".nca": data_d1, "d1.cnmt.nca": meta_d1, "d1.tik": tik(rights_d1, enc_tk),
                                          "d2a.nca": data_d2a, "d2b.nca": data_d2b, "d2.cnmt.nca": meta_d2, "d2.tik": tik(rights_d2, enc_tk)}))
 
+open(out + "/skip.nsp", "wb").write(pfs0({"p.nca": prog_k, "m.cnmt.nca": meta_k, "r.tik": tik(rights, enc_tk)}))
 open(out + "/compressed.nsp", "wb").write(pfs0({"p.nca": prog_c, "m.cnmt.nca": meta_c, "r.tik": tik(rights, enc_tk)}))
 # sparse base: program NCA is a sparse base (its RomFS has holes)
 open(out + "/sparse.nsp", "wb").write(pfs0({"p.nca": prog_s, "c.nca": ctrl_b, "m.cnmt.nca": meta_b, "r.tik": tik(rights, enc_tk)}))

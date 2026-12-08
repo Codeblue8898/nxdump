@@ -41,6 +41,9 @@ public class RunTest {
         try (Container b = open(dir + "/compressed.nsp")) {      // LZ4 / raw / zero blocks in the RomFS
             Dumper.dump(b, null, 0x0100ABCD00022000L, true, true, null, keys, sink(Paths.get(dir, "out_comp")), pr, jobs);
         }
+        try (Container b = open(dir + "/skip.nsp")) {            // encryption type 5 (hash layers in plain)
+            Dumper.dump(b, null, 0x0100ABCD00032000L, true, true, null, keys, sink(Paths.get(dir, "out_skip")), pr, jobs);
+        }
         try (Container b = open(dir + "/sparse.nsp"); Container u = open(dir + "/update.nsp")) {   // sparse base + update
             Dumper.dump(b, u, app, true, true, null, keys, sink(Paths.get(dir, "out_sparse")), pr, jobs);
         }

@@ -9,7 +9,7 @@ import java.util.List;
 public final class Nca {
     public static final int TYPE_PROGRAM = 0, TYPE_META = 1, TYPE_CONTROL = 2, TYPE_MANUAL = 3, TYPE_DATA = 4;
     public static final int FS_ROMFS = 0, FS_PFS = 1;
-    public static final int ENC_NONE = 1, ENC_CTR = 3, ENC_CTR_EX = 4;
+    public static final int ENC_NONE = 1, ENC_CTR = 3, ENC_CTR_EX = 4, ENC_CTR_SKIP = 5, ENC_CTR_EX_SKIP = 6;
 
     public static final class Section {
         public final int index;
@@ -22,6 +22,8 @@ public final class Nca {
             this.fsType = hdr[2] & 0xFF; this.hashType = hdr[3] & 0xFF; this.encType = hdr[4] & 0xFF;
         }
         public boolean exists() { return end > start; }
+        /** AES-CTR-Ex patch storage (type 4, or 6 = the same with skipped hash-layer encryption). */
+        public boolean isCtrEx() { return encType == ENC_CTR_EX || encType == ENC_CTR_EX_SKIP; }
         public long size() { return end - start; }
     }
 
@@ -72,7 +74,7 @@ public final class Nca {
     /** True if this is an update NCA (RomFS stored as a BKTR patch). */
     public boolean isPatchRomFs() {
         Section s = section(FS_ROMFS);
-        return s != null && s.encType == ENC_CTR_EX;
+        return s != null && s.isCtrEx();
     }
 
     /** First existing section with the given fs type, or null. */
@@ -111,7 +113,13 @@ public final class Nca {
             case ENC_NONE: return raw;
             case 0:
             case ENC_CTR: return new Ctr(raw, contentKey(), upper16(s), s.start);
-            case ENC_CTR_EX: throw new NxException(name + ": patch section needs a base game");
+            case ENC_CTR_SKIP: {
+                // Newer NCAs: the hash layers in front of the data level are stored in plain, the data level is AES-CTR.
+                long plain = hashTargetOffset(s);
+                return new SkipLayer(raw, new Ctr(raw, contentKey(), upper16(s), s.start), plain);
+            }
+            case ENC_CTR_EX:
+            case ENC_CTR_EX_SKIP: throw new NxException(name + ": patch section needs a base game");
             default: throw new NxException(name + ": unsupported section encryption " + s.encType);
         }
     }
@@ -155,6 +163,13 @@ public final class Nca {
         for (int i = 0; i < count; i++) { v[i] = t.le64(i, 0); p[i] = t.le64(i, 8); st[i] = t.le32(i, 16); }
         if (v[0] != 0) throw new NxException(name + ": sparse table does not start at 0");
         return new Sparse(src, key, up, s.start, phys, v, p, st, t.end);
+    }
+
+    /** Offset of the data level inside the section (where the hash layers end). */
+    private long hashTargetOffset(Section s) throws IOException {
+        if (s.hashType == 2 || s.hashType == 5) return Bin.le64(s.hdr, 0x40);
+        if (s.hashType == 3 || s.hashType == 6) return Bin.le64(s.hdr, 0x90);
+        throw new NxException(name + ": unsupported hash layout " + s.hashType);
     }
 
     Source fsData(Section s, Source decrypted) throws IOException {
@@ -246,6 +261,22 @@ public final class Nca {
     }
 
     // ---- storages ---------------------------------------------------------------------------
+
+    /** Plain bytes below the boundary, AES-CTR decrypted bytes from it on. */
+    private static final class SkipLayer implements Source {
+        private final Source plain, dec; private final long boundary;
+        SkipLayer(Source plain, Source dec, long boundary) { this.plain = plain; this.dec = dec; this.boundary = boundary; }
+        @Override public long size() { return plain.size(); }
+        @Override public void read(long pos, byte[] b, int off, int len) throws IOException {
+            if (pos < 0 || len < 0 || pos + len > plain.size()) throw new java.io.EOFException("Read past end of section");
+            while (len > 0) {
+                boolean in = pos < boundary;
+                int n = (int) (in ? Math.min(len, boundary - pos) : len);
+                (in ? plain : dec).read(pos, b, off, n);
+                pos += n; off += n; len -= n;
+            }
+        }
+    }
 
     /** Decoded view of a sparse section (see openSparse). */
     private static final class Sparse implements Source {
